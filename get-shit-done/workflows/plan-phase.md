@@ -1,5 +1,9 @@
 <purpose>
-Create executable phase prompts (PLAN.md files) for a roadmap phase with integrated research and verification. Default flow: Research (if needed) -> Plan -> Verify -> Done. Orchestrates gsd-phase-researcher, gsd-planner, and gsd-plan-checker agents with a revision loop (max 3 iterations).
+Create executable phase prompts (PLAN.md files) for a roadmap phase with integrated research and verification. Default flow: Research (if needed) -> Plan -> Verify -> Done. Orchestrates gsd-phase-researcher, gsd-planner, gsd-plan-checker, and optionally gsd-integration-checker agents with a revision loop (max 3 iterations).
+
+Supports two research modes:
+- **Standard** (default): Single researcher produces RESEARCH.md
+- **Deep** (`--deep` flag or `workflow.deep_research` config): Parallel researchers (codebase patterns, domain/external, edge cases/risks, cross-repo) + synthesizer merge + parallel integration verification
 </purpose>
 
 <required_reading>
@@ -13,6 +17,8 @@ Valid GSD subagent types (use exact names — do not fall back to 'general-purpo
 - gsd-phase-researcher — Researches technical approaches for a phase
 - gsd-planner — Creates detailed plans from phase scope
 - gsd-plan-checker — Reviews plan quality before execution
+- gsd-research-synthesizer — Merges parallel research outputs (deep mode)
+- gsd-integration-checker — Verifies cross-system integration risks (deep mode)
 </available_agent_types>
 
 <process>
@@ -34,7 +40,7 @@ Parse JSON for: `researcher_model`, `planner_model`, `checker_model`, `research_
 
 ## 2. Parse and Normalize Arguments
 
-Extract from $ARGUMENTS: phase number (integer or decimal like `2.1`), flags (`--research`, `--skip-research`, `--gaps`, `--skip-verify`, `--prd <filepath>`, `--reviews`, `--text`).
+Extract from $ARGUMENTS: phase number (integer or decimal like `2.1`), flags (`--research`, `--skip-research`, `--deep`, `--gaps`, `--skip-verify`, `--prd <filepath>`, `--reviews`, `--text`).
 
 Set `TEXT_MODE=true` if `--text` is present in $ARGUMENTS OR `text_mode` from init JSON is `true`. When `TEXT_MODE` is active, replace every `AskUserQuestion` call with a plain-text numbered list and ask the user to type their choice number. This is required for Claude Code remote sessions (`/rc` mode) where TUI menus don't work through the Claude App.
 
@@ -233,11 +239,11 @@ If "Run discuss-phase first":
 
 **Skip if:** `--gaps` flag or `--skip-research` flag or `--reviews` flag.
 
-**If `has_research` is true (from init) AND no `--research` flag:** Use existing, skip to step 6.
+**If `has_research` is true (from init) AND no `--research` or `--deep` flag:** Use existing, skip to step 6.
 
-**If RESEARCH.md missing OR `--research` flag:**
+**If RESEARCH.md missing OR `--research` OR `--deep` flag:**
 
-**If no explicit flag (`--research` or `--skip-research`) and not `--auto`:**
+**If no explicit flag (`--research`, `--deep`, or `--skip-research`) and not `--auto`:**
 Ask the user whether to research, with a contextual recommendation based on the phase:
 
 If `TEXT_MODE` is true, present as a plain-text numbered list:
@@ -245,7 +251,8 @@ If `TEXT_MODE` is true, present as a plain-text numbered list:
 Research before planning Phase {X}: {phase_name}?
 
 1. Research first (Recommended) — Investigate domain, patterns, and dependencies before planning. Best for new features, unfamiliar integrations, or architectural changes.
-2. Skip research — Plan directly from context and requirements. Best for bug fixes, simple refactors, or well-understood tasks.
+2. Deep research — Parallel researchers (codebase, domain, risks, cross-repo) with synthesis. Best for complex or cross-cutting phases.
+3. Skip research — Plan directly from context and requirements. Best for bug fixes, simple refactors, or well-understood tasks.
 
 Enter number:
 ```
@@ -259,6 +266,7 @@ AskUserQuestion([
     multiSelect: false,
     options: [
       { label: "Research first (Recommended)", description: "Investigate domain, patterns, and dependencies before planning. Best for new features, unfamiliar integrations, or architectural changes." },
+      { label: "Deep research", description: "Parallel researchers (codebase, domain, risks, cross-repo) with synthesis. Best for complex or cross-cutting phases." },
       { label: "Skip research", description: "Plan directly from context and requirements. Best for bug fixes, simple refactors, or well-understood tasks." }
     ]
   }
@@ -266,8 +274,287 @@ AskUserQuestion([
 ```
 
 If user selects "Skip research": skip to step 6.
+If user selects "Deep research": set `--deep` flag active.
 
 **If `--auto` and `research_enabled` is false:** Skip research silently (preserves automated behavior).
+
+```bash
+PHASE_DESC=$(node "$HOME/.claude/get-shit-done/bin/gsd-tools.cjs" roadmap get-phase "${PHASE}" --pick section)
+```
+
+### Determine research mode
+
+```bash
+DEEP_CFG=$(node "$HOME/.claude/get-shit-done/bin/gsd-tools.cjs" config-get workflow.deep_research 2>/dev/null || echo "false")
+```
+
+**If `--deep` flag present OR `DEEP_CFG` is true:** → Step 5a (Parallel Deep Research)
+**Otherwise:** → Step 5b (Standard Single Research)
+
+### 5a. Parallel Deep Research
+
+Display banner:
+```
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+ GSD ► DEEP RESEARCHING PHASE {X}
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+◆ Spawning parallel researchers...
+  → Codebase patterns
+  → Domain & external
+  → Edge cases & risks
+  {→ Cross-repo integration (if phase touches multiple repos)}
+```
+
+**Determine if cross-repo:** Check phase description and CONTEXT.md for references to portal, other repos, cross-repo work, or multiple codebases. If found, spawn 4 researchers; otherwise spawn 3.
+
+**Spawn all researchers as simultaneous parallel Task calls:**
+
+**Researcher 1: Codebase Patterns**
+```
+Task(
+  prompt="<objective>
+    Research CODEBASE PATTERNS for Phase {phase_number}: {phase_name}
+    Answer: 'How does this codebase already handle similar things?'
+    Focus: existing conventions, test patterns, error handling, similar features already built
+    </objective>
+
+    <research_dimension>codebase-patterns</research_dimension>
+
+    <files_to_read>
+    - {context_path} (USER DECISIONS from /gsd:discuss-phase)
+    - {requirements_path} (Project requirements)
+    - {state_path} (Project decisions and history)
+    </files_to_read>
+
+    <additional_context>
+    **Phase description:** {phase_description}
+    **Phase requirement IDs (MUST address):** {phase_req_ids}
+    **Project instructions:** Read ./CLAUDE.md if exists — follow project-specific guidelines
+    **Project skills:** Check .claude/skills/ or .agents/skills/ directory (if either exists)
+    </additional_context>
+
+    <focus_areas>
+    - Grep the codebase for patterns similar to what this phase builds
+    - Identify existing test conventions (table-driven, mocks, integration)
+    - Document existing error handling and logging patterns
+    - Note utility functions or helpers that should be reused
+    - Identify import patterns and package boundaries
+    </focus_areas>
+
+    <output>
+    Write to: {phase_dir}/{phase_num}-RESEARCH-codebase.md
+    Use standard RESEARCH.md sections but focus on codebase findings.
+    Do NOT commit — synthesizer will commit all research together.
+    </output>",
+  subagent_type="gsd-phase-researcher",
+  model="{researcher_model}",
+  description="Research codebase Phase {phase}"
+)
+```
+
+**Researcher 2: Domain & External**
+```
+Task(
+  prompt="<objective>
+    Research DOMAIN & EXTERNAL knowledge for Phase {phase_number}: {phase_name}
+    Answer: 'What libraries, APIs, and best practices apply to this domain?'
+    Focus: external dependencies, library choices, API contracts, industry patterns
+    </objective>
+
+    <research_dimension>domain-external</research_dimension>
+
+    <files_to_read>
+    - {context_path} (USER DECISIONS from /gsd:discuss-phase)
+    - {requirements_path} (Project requirements)
+    - {state_path} (Project decisions and history)
+    </files_to_read>
+
+    <additional_context>
+    **Phase description:** {phase_description}
+    **Phase requirement IDs (MUST address):** {phase_req_ids}
+    **Project instructions:** Read ./CLAUDE.md if exists — follow project-specific guidelines
+    **Project skills:** Check .claude/skills/ or .agents/skills/ directory (if either exists)
+    </additional_context>
+
+    <focus_areas>
+    - Research libraries and tools needed for this phase's domain
+    - Check official docs for APIs being used (use Context7 first)
+    - Identify standard patterns in this domain (state machines, crypto, protocols, etc.)
+    - Document version requirements and compatibility
+    - Find authoritative references and examples
+    </focus_areas>
+
+    <output>
+    Write to: {phase_dir}/{phase_num}-RESEARCH-domain.md
+    Use standard RESEARCH.md sections but focus on domain/external findings.
+    Do NOT commit — synthesizer will commit all research together.
+    </output>",
+  subagent_type="gsd-phase-researcher",
+  model="{researcher_model}",
+  description="Research domain Phase {phase}"
+)
+```
+
+**Researcher 3: Edge Cases & Risks**
+```
+Task(
+  prompt="<objective>
+    Research EDGE CASES & RISKS for Phase {phase_number}: {phase_name}
+    Answer: 'What could go wrong, and how do we prevent it?'
+    Focus: race conditions, security concerns, failure modes, backward compatibility, data integrity
+    </objective>
+
+    <research_dimension>edge-cases-risks</research_dimension>
+
+    <files_to_read>
+    - {context_path} (USER DECISIONS from /gsd:discuss-phase)
+    - {requirements_path} (Project requirements)
+    - {state_path} (Project decisions and history)
+    </files_to_read>
+
+    <additional_context>
+    **Phase description:** {phase_description}
+    **Phase requirement IDs (MUST address):** {phase_req_ids}
+    **Project instructions:** Read ./CLAUDE.md if exists — follow project-specific guidelines
+    **Project skills:** Check .claude/skills/ or .agents/skills/ directory (if either exists)
+    </additional_context>
+
+    <focus_areas>
+    - Identify concurrency risks (race conditions, deadlocks, data races)
+    - Identify security risks (injection, auth bypass, data exposure)
+    - Identify failure modes (network, disk, OOM, timeout)
+    - Check backward compatibility with existing data/APIs
+    - Identify platform-specific gotchas (Windows, macOS, Linux)
+    - Document what tests MUST exist to catch these risks
+    </focus_areas>
+
+    <output>
+    Write to: {phase_dir}/{phase_num}-RESEARCH-risks.md
+    Use standard RESEARCH.md sections but focus on risks and edge cases.
+    Do NOT commit — synthesizer will commit all research together.
+    </output>",
+  subagent_type="gsd-phase-researcher",
+  model="{researcher_model}",
+  description="Research risks Phase {phase}"
+)
+```
+
+**Researcher 4: Cross-Repo Integration (conditional — only if cross-repo detected)**
+```
+Task(
+  prompt="<objective>
+    Research CROSS-REPO INTEGRATION for Phase {phase_number}: {phase_name}
+    Answer: 'What does the other codebase expect, and how do we ensure contract alignment?'
+    Focus: API contracts, schema alignment, response shapes, shared types, deployment coordination
+    </objective>
+
+    <research_dimension>cross-repo</research_dimension>
+
+    <files_to_read>
+    - {context_path} (USER DECISIONS from /gsd:discuss-phase)
+    - {requirements_path} (Project requirements)
+    - {state_path} (Project decisions and history)
+    </files_to_read>
+
+    <additional_context>
+    **Phase description:** {phase_description}
+    **Phase requirement IDs (MUST address):** {phase_req_ids}
+    **Project instructions:** Read ./CLAUDE.md if exists — follow project-specific guidelines
+    **Cross-repo codebase:** Read the other repo's relevant files to understand its contract expectations
+    </additional_context>
+
+    <focus_areas>
+    - Read the other repo's relevant route handlers, types, and schemas
+    - Document the exact wire contract (request/response shapes)
+    - Identify schema migrations needed on the other side
+    - Check for existing tests that validate the cross-repo contract
+    - Document deployment order dependencies (which repo deploys first?)
+    - Identify shared types or helpers that must stay in sync
+    </focus_areas>
+
+    <output>
+    Write to: {phase_dir}/{phase_num}-RESEARCH-crossrepo.md
+    Use standard RESEARCH.md sections but focus on cross-repo findings.
+    Do NOT commit — synthesizer will commit all research together.
+    </output>",
+  subagent_type="gsd-phase-researcher",
+  model="{researcher_model}",
+  description="Research cross-repo Phase {phase}"
+)
+```
+
+### Synthesize Research
+
+After all parallel researchers complete:
+
+Display: `◆ Synthesizing research findings...`
+
+```
+Task(
+  prompt="
+    <task>
+    Synthesize parallel phase research outputs into a unified RESEARCH.md for Phase {phase_number}: {phase_name}.
+    </task>
+
+    <files_to_read>
+    - {phase_dir}/{phase_num}-RESEARCH-codebase.md (Codebase patterns)
+    - {phase_dir}/{phase_num}-RESEARCH-domain.md (Domain & external)
+    - {phase_dir}/{phase_num}-RESEARCH-risks.md (Edge cases & risks)
+    - {phase_dir}/{phase_num}-RESEARCH-crossrepo.md (Cross-repo — may not exist)
+    </files_to_read>
+
+    <instructions>
+    1. Read all research files that exist (crossrepo file may not exist)
+    2. Synthesize into a single RESEARCH.md using standard phase research format:
+       - ## User Constraints (from CONTEXT.md decisions — MUST be first section)
+       - ## Standard Stack (from domain research)
+       - ## Architecture Patterns (from codebase + domain research)
+       - ## Common Pitfalls (from risks research — with severity and prevention)
+       - ## Don't Hand-Roll (existing helpers to reuse — from codebase research)
+       - ## Code Examples (from domain + codebase research)
+       - ## Cross-Repo Contracts (from cross-repo research — include if applicable)
+       - ## Validation Architecture (what tests MUST exist — from risks research)
+       - ## Sources
+       - ## Metadata (research dimensions used, confidence levels per dimension)
+    3. Be opinionated — the planner needs clear recommendations, not wishy-washy summaries
+    4. Preserve confidence levels from individual researchers
+    5. Flag contradictions between researchers explicitly
+    6. Include a ## Deep Research Summary section at the top listing which dimensions were researched and key findings from each
+    </instructions>
+
+    <output>
+    Write to: {phase_dir}/{phase_num}-RESEARCH.md
+    </output>
+
+    <commit>
+    Commit ALL research files together:
+    node \"$HOME/.claude/get-shit-done/bin/gsd-tools.cjs\" commit 'docs(${padded_phase}): complete deep phase research' --files '{phase_dir}/'
+    </commit>
+  ",
+  subagent_type="gsd-research-synthesizer",
+  model="{checker_model}",
+  description="Synthesize Phase {phase} research"
+)
+```
+
+### Handle Deep Research Return
+
+Display research dimension summary:
+```
+◆ Deep research complete:
+  → Codebase patterns: {confidence from metadata}
+  → Domain & external: {confidence}
+  → Edge cases & risks: {confidence}
+  {→ Cross-repo: {confidence}}
+  Synthesized into {phase_num}-RESEARCH.md
+```
+
+Continue to step 5.5.
+
+**If synthesis fails:** Display warning and fall back to step 5b (single researcher).
+
+### 5b. Standard Single Research
 
 Display banner:
 ```
@@ -276,12 +563,6 @@ Display banner:
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
 ◆ Spawning researcher...
-```
-
-### Spawn gsd-phase-researcher
-
-```bash
-PHASE_DESC=$(node "$HOME/.claude/get-shit-done/bin/gsd-tools.cjs" roadmap get-phase "${PHASE}" --pick section)
 ```
 
 Research prompt:
@@ -322,7 +603,7 @@ Task(
 
 ### Handle Researcher Return
 
-- **`## RESEARCH COMPLETE`:** Display confirmation, continue to step 6
+- **`## RESEARCH COMPLETE`:** Display confirmation, continue to step 5.5
 - **`## RESEARCH BLOCKED`:** Display blocker, offer: 1) Provide context, 2) Skip research, 3) Abort
 
 ## 5.5. Create Validation Strategy
@@ -556,7 +837,7 @@ Task(
 - **`## CHECKPOINT REACHED`:** Present to user, get response, spawn continuation (step 12)
 - **`## PLANNING INCONCLUSIVE`:** Show attempts, offer: Add context / Retry / Manual
 
-## 10. Spawn gsd-plan-checker Agent
+## 10. Spawn Verification Agents
 
 Display banner:
 ```
@@ -565,7 +846,10 @@ Display banner:
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
 ◆ Spawning plan checker...
+{◆ Spawning integration checker... (if --deep)}
 ```
+
+### 10a. Spawn gsd-plan-checker (always)
 
 Checker prompt:
 
@@ -603,10 +887,67 @@ Task(
 )
 ```
 
-## 11. Handle Checker Return
+### 10b. Spawn gsd-integration-checker (if --deep)
 
-- **`## VERIFICATION PASSED`:** Display confirmation, proceed to step 13.
-- **`## ISSUES FOUND`:** Display issues, check iteration count, proceed to step 12.
+**Only if `--deep` flag or `workflow.deep_research` config is true.** Spawn in parallel with plan-checker (same Task message, both calls simultaneous):
+
+```
+Task(
+  prompt="
+    <verification_context>
+    **Phase:** {phase_number}
+    **Phase Goal:** {goal from ROADMAP}
+
+    <files_to_read>
+    - {PHASE_DIR}/*-PLAN.md (Plans to verify for integration risks)
+    - {roadmap_path} (Roadmap — for adjacent phase context)
+    - {context_path} (USER DECISIONS from /gsd:discuss-phase)
+    - {research_path} (Technical Research — includes risk analysis and cross-repo findings)
+    </files_to_read>
+
+    **Project instructions:** Read ./CLAUDE.md if exists
+    </verification_context>
+
+    <focus>
+    Check whether plans will integrate correctly with the existing codebase:
+    1. Do plans import/use existing packages correctly?
+    2. Do plans respect existing API contracts and wire formats?
+    3. Will changes break adjacent packages or tests?
+    4. Are cross-package dependencies correctly identified?
+    5. For cross-repo phases: does the plan account for both sides of the contract?
+    6. Are there ordering dependencies between plans that the wave structure misses?
+    </focus>
+
+    <expected_output>
+    - ## INTEGRATION CHECK PASSED — no cross-system risks identified
+    - ## INTEGRATION RISKS FOUND — structured risk list with severity and affected files
+    </expected_output>
+  ",
+  subagent_type="gsd-integration-checker",
+  model="{checker_model}",
+  description="Integration check Phase {phase} plans"
+)
+```
+
+## 11. Handle Verification Returns
+
+Wait for both agents (if --deep) or just plan-checker (standard).
+
+**Plan checker result:**
+- **`## VERIFICATION PASSED`:** Mark structural check passed.
+- **`## ISSUES FOUND`:** Collect structural issues.
+
+**Integration checker result (if spawned):**
+- **`## INTEGRATION CHECK PASSED`:** Display confirmation, no action needed.
+- **`## INTEGRATION RISKS FOUND`:** Collect integration risks. Display:
+  ```
+  ⚠ Integration risks identified:
+  {risk summaries from integration checker}
+  ```
+
+**Combined routing:**
+- **Both passed (or only plan-checker spawned and passed):** Display confirmation, proceed to step 13.
+- **Either has issues:** Merge all issues (structural + integration) into a combined issue list, check iteration count, proceed to step 12. The planner receives both structural and integration issues together for revision.
 
 ## 12. Revision Loop (Max 3 Iterations)
 
@@ -783,8 +1124,8 @@ Output this markdown directly (not as a code block):
 | 1    | 01, 02 | [objectives] |
 | 2    | 03     | [objective]  |
 
-Research: {Completed | Used existing | Skipped}
-Verification: {Passed | Passed with override | Skipped}
+Research: {Deep (N dimensions) | Completed | Used existing | Skipped}
+Verification: {Deep (structural + integration) | Passed | Passed with override | Skipped}
 
 ───────────────────────────────────────────────────────────────
 
@@ -837,11 +1178,13 @@ If freezes persist, try `--skip-research` to reduce the agent chain from 3 to 2 
 - [ ] Phase directory created if needed
 - [ ] CONTEXT.md loaded early (step 4) and passed to ALL agents
 - [ ] Research completed (unless --skip-research or --gaps or exists)
-- [ ] gsd-phase-researcher spawned with CONTEXT.md
+- [ ] If --deep: parallel researchers spawned (codebase, domain, risks, cross-repo) + synthesizer merged output
+- [ ] If standard: single gsd-phase-researcher spawned with CONTEXT.md
 - [ ] Existing plans checked
 - [ ] gsd-planner spawned with CONTEXT.md + RESEARCH.md
 - [ ] Plans created (PLANNING COMPLETE or CHECKPOINT handled)
 - [ ] gsd-plan-checker spawned with CONTEXT.md
+- [ ] If --deep: gsd-integration-checker spawned in parallel with plan-checker
 - [ ] Verification passed OR user override OR max iterations with user decision
 - [ ] User sees status between agent spawns
 - [ ] User knows next steps
